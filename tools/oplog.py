@@ -7,13 +7,19 @@
                                [--agent X] [--amount A] [--outcome O] [--basis B] [--refers-to SEQ:RELATION]
                                [--reference R] [--source S] [--source-id ID] [--time ISO] [--time-quality Q]
 
+  python tools/oplog.py attach (entry|registry) SEQ SIGFILE   add an SSH signature to an entry
+
 Each entry's entry_sha256 is sha256 over canonical JSON (sorted keys, compact separators) of every
-field except entry_sha256 and signature. prev_entry_sha256 links entries. A signature is an SSH
-signature (ssh-keygen -Y sign, namespace coeternal-operator) over the entry_sha256 hex string,
-made with a key that operators.jsonl lists as valid for that operator at the entry's time.
-Stdlib only; signature checks also need ssh-keygen.
+field except entry_sha256 and signatures. prev_entry_sha256 links entries. `signatures` is a list
+of {alg, public_key, sig} over the entry_sha256 hex string, each by a key that operators.jsonl
+lists as valid for that operator at the entry's time:
+  ssh-ed25519        SSH signature (ssh-keygen -Y sign, namespace coeternal-operator)
+  slh-dsa-sha2-128s  FIPS 205 hash-based signature, context coeternal-operator (needs pqcrypto)
+A signed entry needs a valid signature for every algorithm the operator has an active key for.
+Stdlib only, apart from ssh-keygen and, for SLH-DSA keys, pqcrypto.
 """
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -28,7 +34,7 @@ ENTRIES = ROOT / "entries.jsonl"
 REGISTRY = ROOT / "operators.jsonl"
 ALLOWED = json.loads((ROOT / "tools" / "allowed_addresses.json").read_text())
 NAMESPACE = "coeternal-operator"
-UNHASHED = ("entry_sha256", "signature")
+UNHASHED = ("entry_sha256", "signatures")
 SCHEMA = "coeternal.operator.entry/v1"
 VOCAB = {
     "kind": {"action", "decision", "attestation"},
@@ -41,7 +47,7 @@ VOCAB = {
 RELATIONS = {"corrects", "abandons", "supersedes", "completes", "reverts"}
 REQUIRED = ("schema", "seq", "prev_entry_sha256", "time", "time_quality", "recorded_at", "kind", "operation",
             "action", "operator", "agent", "system", "via", "amount", "outcome", "basis", "refers_to",
-            "reference", "source", "source_id", "entry_sha256", "signature")
+            "reference", "source", "source_id", "entry_sha256", "signatures")
 
 
 def check_fields(entries: list[dict]) -> list[str]:
@@ -107,14 +113,42 @@ def keys_at(registry: list[dict], operator: str, when: str) -> list[str]:
     return list(active)
 
 
-def ssh_verify(public_key: str, operator: str, message: str, signature: str) -> bool:
-    with tempfile.TemporaryDirectory() as d:
-        allowed, sig = Path(d) / "allowed", Path(d) / "sig"
-        allowed.write_text(f"{operator} namespaces=\"{NAMESPACE}\" {public_key}\n")
-        sig.write_text(signature)
-        r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", operator, "-n", NAMESPACE,
-                            "-s", str(sig)], input=message.encode(), capture_output=True)
-        return r.returncode == 0
+def sig_verify(sig: dict, operator: str, message: str) -> bool:
+    alg, pub, value = sig.get("alg"), sig.get("public_key", ""), sig.get("sig")
+    if not value or not pub.startswith(f"{alg} "):
+        return False
+    if alg == "ssh-ed25519":
+        with tempfile.TemporaryDirectory() as d:
+            allowed, f = Path(d) / "allowed", Path(d) / "sig"
+            allowed.write_text(f"{operator} namespaces=\"{NAMESPACE}\" {pub}\n")
+            f.write_text(value)
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", operator, "-n", NAMESPACE,
+                                "-s", str(f)], input=message.encode(), capture_output=True)
+            return r.returncode == 0
+    if alg == "slh-dsa-sha2-128s":
+        from pqcrypto.sign import slh_dsa_sha2_128s
+        try:
+            slh_dsa_sha2_128s.verify(base64.b64decode(pub.split()[1]), message.encode(), base64.b64decode(value),
+                                     context=NAMESPACE.encode())
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def check_signatures(rec: dict, operator: str, keys: list[str], label: str) -> list[str]:
+    """Every signature must be by one of `keys` and verify; every algorithm among `keys` must be covered."""
+    problems, good = [], set()
+    for sig in rec.get("signatures") or []:
+        if sig.get("public_key") not in keys:
+            problems.append(f"{label}: {sig.get('alg')} key not active for {operator}")
+        elif not sig_verify(sig, operator, rec["entry_sha256"]):
+            problems.append(f"{label}: {sig.get('alg')} signature invalid")
+        else:
+            good.add(sig["alg"])
+    for alg in {k.split()[0] for k in keys} - good:
+        problems.append(f"{label}: no valid {alg} signature")
+    return problems
 
 
 def verify() -> int:
@@ -126,18 +160,18 @@ def verify() -> int:
     for i, r in enumerate(registry):
         signer = r.get("signed_by")
         keys = [r["public_key"]] if i == 0 else keys_at(registry[:i], signer, r["time"])
-        if not r.get("signature") or not any(ssh_verify(k, signer, r["entry_sha256"], r["signature"]) for k in keys):
-            problems.append(f"registry seq {r['seq']}: missing or invalid signature")
+        if not r.get("signatures"):
+            problems.append(f"registry seq {r['seq']}: unsigned")
+        else:
+            problems += check_signatures(r, signer, keys, f"registry seq {r['seq']}")
     signed = unsigned = 0
     for e in entries:
-        if not e.get("signature"):
+        if not e.get("signatures"):
             unsigned += 1
             continue
-        keys = keys_at(registry, e["operator"], e["time"])
-        if any(ssh_verify(k, e["operator"], e["entry_sha256"], e["signature"]) for k in keys):
-            signed += 1
-        else:
-            problems.append(f"entry seq {e['seq']}: invalid signature for {e['operator']}")
+        found = check_signatures(e, e["operator"], keys_at(registry, e["operator"], e["time"]), f"entry seq {e['seq']}")
+        problems += found
+        signed += not found
     print("\n".join(problems) or f"ok: {len(entries)} entries ({signed} signed, {unsigned} unsigned), "
                                    f"{len(registry)} registry entries")
     return 1 if problems else 0
@@ -197,7 +231,7 @@ def append(args) -> int:
            "via": args.via, "amount": args.amount, "outcome": args.outcome, "basis": args.basis,
            "refers_to": refers, "reference": args.reference, "source": args.source, "source_id": args.source_id}
     rec["entry_sha256"] = body_hash(rec)
-    rec["signature"] = None
+    rec["signatures"] = []
     problems = check_fields([rec])
     if problems:
         print("\n".join(problems))
@@ -206,6 +240,27 @@ def append(args) -> int:
         f.write(canonical(rec) + b"\n")
     print(rec["seq"], rec["entry_sha256"])
     return 0
+
+
+def attach(kind: str, seq: int, sigfile: str) -> int:
+    """Add an SSH signature (output of ssh-keygen -Y sign) to an entry or registry entry, after checking it."""
+    path = ENTRIES if kind == "entry" else REGISTRY
+    recs = load(path)
+    rec = recs[seq]
+    operator = rec.get("operator") if kind == "entry" else rec.get("signed_by")
+    keys = ([rec["public_key"]] if kind == "registry" and seq == 0
+            else keys_at(load(REGISTRY)[:seq] if kind == "registry" else load(REGISTRY), operator, rec["time"]))
+    value = Path(sigfile).read_text()
+    for key in keys:
+        sig = {"alg": key.split()[0], "public_key": " ".join(key.split()[:2]) if key.startswith("ssh-") else key,
+               "sig": value}
+        if sig_verify(sig, operator, rec["entry_sha256"]):
+            rec["signatures"] = [s for s in rec.get("signatures") or [] if s["alg"] != sig["alg"]] + [sig]
+            path.write_bytes(b"".join(canonical(r) + b"\n" for r in recs))
+            print(f"attached {sig['alg']} signature by {operator} to {kind} seq {seq}")
+            return 0
+    print(f"signature does not verify for {operator} on {kind} seq {seq}")
+    return 1
 
 
 if __name__ == "__main__":
@@ -221,5 +276,11 @@ if __name__ == "__main__":
     a.add_argument("--outcome", default="success")
     a.add_argument("--basis", default="observed")
     a.add_argument("--time-quality", default="exact")
+    t = sub.add_parser("attach")
+    t.add_argument("kind", choices=["entry", "registry"])
+    t.add_argument("seq", type=int)
+    t.add_argument("sigfile")
     args = p.parse_args()
+    if args.cmd == "attach":
+        sys.exit(attach(args.kind, args.seq, args.sigfile))
     sys.exit({"verify": verify, "pii": pii, "status": status}.get(args.cmd, lambda: append(args))())

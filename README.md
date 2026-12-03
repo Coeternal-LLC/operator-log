@@ -17,11 +17,16 @@ working for them. The company's own actions are in its own log; observed outside
   - `basis`: `observed`, `reported`, `inferred`
   - `refers_to`: `{seq, relation}` with relation `corrects`, `abandons`, `supersedes`, `completes`, `reverts`; signed entries never change, so later facts about an entry come in this way, and `oplog.py status` derives each entry's current status
   - `reference`, `source`, `source_id`: what the action produced, and where its time and facts came from
-  - `entry_sha256`: sha256 over canonical JSON (sorted keys, compact separators) of every field except `entry_sha256` and `signature`; `prev_entry_sha256` links entries
-  - `signature`: SSH signature over the `entry_sha256` hex string, namespace `coeternal-operator`
-- Format history: v0 entries (2026-12-02, unsigned) were replaced by v1 before any signature; v0 remains in git history
+  - `entry_sha256`: sha256 over canonical JSON (sorted keys, compact separators) of every field except `entry_sha256` and `signatures`; `prev_entry_sha256` links entries
+  - `signatures`: list of `{alg, public_key, sig}` over the `entry_sha256` hex string
+    - `ssh-ed25519`: SSH signature, namespace `coeternal-operator`
+    - `slh-dsa-sha2-128s`: FIPS 205 hash-based signature, context `coeternal-operator`; survives a break of elliptic curves
+    - a signed entry needs a valid signature for every algorithm the operator has an active key for
+- Format history
+  - v0 entries (2026-12-02, unsigned) were replaced by v1 before any signature; v0 remains in git history
+  - 2026-12-03, before any signature: `signature` became the list `signatures`, so entries can carry more than one algorithm; neither field is hashed, so no entry hash changed
 - `operators.jsonl`: registry of operators and their public keys (`add`, `rotate`, `revoke`); every change after the first is signed by an operator already active
-- `tools/oplog.py`: `verify` (chain, fields, registry, signatures), `pii` (personal data scan), `status`, `append`
+- `tools/oplog.py`: `verify` (chain, fields, registry, signatures), `pii` (personal data scan), `status`, `append`, `attach` (add a checked SSH signature)
 - `tools/allowed_addresses.json`: the only wallet and contract addresses entries may mention
 
 ## Rules
@@ -31,4 +36,7 @@ working for them. The company's own actions are in its own log; observed outside
 ## Becoming an operator
 1. Make a key used only for this role: `ssh-keygen -t ed25519 -C "<name> coeternal operator" -f ~/.ssh/coeternal_operator`
 2. Send the public key (`~/.ssh/coeternal_operator.pub`) to an existing operator, who adds it to `operators.jsonl` with a signed `add` entry. The first operator's entry signs itself.
-3. Sign an entry: `printf %s <entry_sha256> | ssh-keygen -Y sign -f ~/.ssh/coeternal_operator -n coeternal-operator` and put the output in the entry's `signature` field.
+3. Sign an entry: `printf %s <entry_sha256> | ssh-keygen -Y sign -f ~/.ssh/coeternal_operator -n coeternal-operator > sig`, then `python tools/oplog.py attach entry <seq> sig`.
+4. Optional, recommended: add an SLH-DSA key (`slh-dsa-sha2-128s <base64>`) through the registry; from then on your entries need both signatures.
+
+Log heads are also anchored by hash with OpenTimestamps (Bitcoin) from the [ledger](https://github.com/Coeternal-LLC/ledger) repo, so the history stays provable even if every signature algorithm breaks.
