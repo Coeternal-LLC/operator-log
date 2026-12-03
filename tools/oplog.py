@@ -2,8 +2,10 @@
 
   python tools/oplog.py verify     chain, registry and signature checks
   python tools/oplog.py pii        fail if personal data appears anywhere in the log
-  python tools/oplog.py append --operator NAME --where W --action A [--agent X] [--reference R]
-                                   [--source S] [--source-id ID] [--time ISO] [--time-quality Q]
+  python tools/oplog.py status     current status of each entry, derived from later refers_to entries
+  python tools/oplog.py append --kind K --operation O --operator NAME --system S --via V --action A
+                               [--agent X] [--amount A] [--outcome O] [--basis B] [--refers-to SEQ:RELATION]
+                               [--reference R] [--source S] [--source-id ID] [--time ISO] [--time-quality Q]
 
 Each entry's entry_sha256 is sha256 over canonical JSON (sorted keys, compact separators) of every
 field except entry_sha256 and signature. prev_entry_sha256 links entries. A signature is an SSH
@@ -27,6 +29,39 @@ REGISTRY = ROOT / "operators.jsonl"
 ALLOWED = json.loads((ROOT / "tools" / "allowed_addresses.json").read_text())
 NAMESPACE = "coeternal-operator"
 UNHASHED = ("entry_sha256", "signature")
+SCHEMA = "coeternal.operator.entry/v1"
+VOCAB = {
+    "kind": {"action", "decision", "attestation"},
+    "operation": {"create", "update", "delete", "publish", "configure", "transfer", "pay", "share", "sign",
+                  "approve", "authenticate", "deploy", "build", "run", "read", "cancel", "decide", "attest"},
+    "time_quality": {"exact", "minute", "estimated"},
+    "outcome": {"success", "failure", "pending", "unknown", "other"},
+    "basis": {"observed", "reported", "inferred"},
+}
+RELATIONS = {"corrects", "abandons", "supersedes", "completes", "reverts"}
+REQUIRED = ("schema", "seq", "prev_entry_sha256", "time", "time_quality", "recorded_at", "kind", "operation",
+            "action", "operator", "agent", "system", "via", "amount", "outcome", "basis", "refers_to",
+            "reference", "source", "source_id", "entry_sha256", "signature")
+
+
+def check_fields(entries: list[dict]) -> list[str]:
+    problems = []
+    for e in entries:
+        if e.get("schema") != SCHEMA:
+            problems.append(f"entry seq {e.get('seq')}: schema is not {SCHEMA}")
+            continue
+        missing = [f for f in REQUIRED if f not in e]
+        extra = [f for f in e if f not in REQUIRED]
+        if missing or extra:
+            problems.append(f"entry seq {e['seq']}: missing {missing} extra {extra}")
+        for f, allowed in VOCAB.items():
+            if e.get(f) not in allowed:
+                problems.append(f"entry seq {e['seq']}: {f}={e.get(f)!r} not in {sorted(allowed)}")
+        r = e.get("refers_to")
+        if r is not None and (not isinstance(r, dict) or r.get("relation") not in RELATIONS
+                              or not isinstance(r.get("seq"), int) or not 0 <= r["seq"] < e["seq"]):
+            problems.append(f"entry seq {e['seq']}: bad refers_to {r!r}")
+    return problems
 
 
 def canonical(obj) -> bytes:
@@ -85,6 +120,7 @@ def ssh_verify(public_key: str, operator: str, message: str, signature: str) -> 
 def verify() -> int:
     entries, registry = load(ENTRIES), load(REGISTRY)
     problems = check_chain(entries, "entry_sha256", "prev_entry_sha256", "entry")
+    problems += check_fields(entries)
     problems += check_chain(registry, "entry_sha256", "prev_entry_sha256", "registry")
     # registry: every change after the first must be signed by an operator already active
     for i, r in enumerate(registry):
@@ -105,6 +141,20 @@ def verify() -> int:
     print("\n".join(problems) or f"ok: {len(entries)} entries ({signed} signed, {unsigned} unsigned), "
                                    f"{len(registry)} registry entries")
     return 1 if problems else 0
+
+
+def status() -> int:
+    entries = load(ENTRIES)
+    state = {e["seq"]: "open" for e in entries}
+    names = {"corrects": "corrected", "abandons": "abandoned", "supersedes": "superseded",
+             "completes": "completed", "reverts": "reverted"}
+    for e in entries:
+        r = e.get("refers_to")
+        if r:
+            state[r["seq"]] = f"{names[r['relation']]} by {e['seq']}"
+    for e in entries:
+        print(f"{e['seq']:>3} {e['time'][11:19]} {e['kind']:<11} {state[e['seq']]:<18} {e['action'][:70]}")
+    return 0
 
 
 PII = [
@@ -135,13 +185,23 @@ def pii() -> int:
 def append(args) -> int:
     entries = load(ENTRIES)
     prev = entries[-1] if entries else None
-    when = args.time or datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
-    rec = {"schema": "coeternal.operator.entry/v0", "seq": prev["seq"] + 1 if prev else 0,
-           "prev_entry_sha256": prev["entry_sha256"] if prev else None, "time": when,
-           "time_quality": args.time_quality, "operator": args.operator, "agent": args.agent, "where": args.where,
-           "action": args.action, "reference": args.reference, "source": args.source, "source_id": args.source_id}
+    now = datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds")
+    refers = None
+    if args.refers_to:
+        seq, rel = args.refers_to.split(":")
+        refers = {"seq": int(seq), "relation": rel}
+    rec = {"schema": SCHEMA, "seq": prev["seq"] + 1 if prev else 0,
+           "prev_entry_sha256": prev["entry_sha256"] if prev else None, "time": args.time or now,
+           "time_quality": args.time_quality, "recorded_at": now, "kind": args.kind, "operation": args.operation,
+           "action": args.action, "operator": args.operator, "agent": args.agent, "system": args.system,
+           "via": args.via, "amount": args.amount, "outcome": args.outcome, "basis": args.basis,
+           "refers_to": refers, "reference": args.reference, "source": args.source, "source_id": args.source_id}
     rec["entry_sha256"] = body_hash(rec)
     rec["signature"] = None
+    problems = check_fields([rec])
+    if problems:
+        print("\n".join(problems))
+        return 1
     with ENTRIES.open("ab") as f:
         f.write(canonical(rec) + b"\n")
     print(rec["seq"], rec["entry_sha256"])
@@ -151,13 +211,15 @@ def append(args) -> int:
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("verify")
-    sub.add_parser("pii")
+    for c in ("verify", "pii", "status"):
+        sub.add_parser(c)
     a = sub.add_parser("append")
-    for f in ("operator", "where", "action"):
+    for f in ("kind", "operation", "operator", "system", "via", "action"):
         a.add_argument(f"--{f}", required=True)
-    for f in ("agent", "reference", "source", "source-id", "time"):
+    for f in ("agent", "amount", "refers-to", "reference", "source", "source-id", "time"):
         a.add_argument(f"--{f}")
+    a.add_argument("--outcome", default="success")
+    a.add_argument("--basis", default="observed")
     a.add_argument("--time-quality", default="exact")
     args = p.parse_args()
-    sys.exit({"verify": verify, "pii": pii}.get(args.cmd, lambda: append(args))())
+    sys.exit({"verify": verify, "pii": pii, "status": status}.get(args.cmd, lambda: append(args))())
