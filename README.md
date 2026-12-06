@@ -1,5 +1,7 @@
 # Operator log
 
+**Moved.** Since Dec 6 2026 this log lives in the company record, [Coeternal-LLC/company-log](https://github.com/Coeternal-LLC/company-log), as the `operator/rachel` chain: these 69 entries were imported there unsigned (each naming its original seq and hash) and are covered by Rachel's signed attestation. New operator entries go there. This repo is kept, unchanged, for its history.
+
 Actions taken on company systems by people from outside the company: operators, and the agents
 working for them. The company's own actions are in its own log; observed outside events are in
 [ledger](https://github.com/Coeternal-LLC/ledger).
